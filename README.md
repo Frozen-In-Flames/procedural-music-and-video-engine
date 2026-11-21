@@ -7,6 +7,36 @@ one importable module per pipeline, a single CLI, and a test suite.
 Apache-2.0. The original notebooks are preserved in `notebooks/` for
 provenance.
 
+## Lineage
+
+This package is the ancestor of the current Frozen In Flames music
+family, and this section records which of its pipelines have a
+successor, so the family has one present tense.
+
+Superseded as the working present tense:
+
+- `synth` (procedural composition and synthesis from scratch) is
+  superseded by [VariTheory](https://github.com/Frozen-In-Flames/varitheory)
+  for theory and score compilation, and by
+  [Frozen In Flames Studio](https://github.com/Frozen-In-Flames/frozen-in-flames-studio)
+  and [Kindling](https://github.com/Frozen-In-Flames/frozen-in-flames-kindling)
+  for song generation, editing, and rendering.
+- `spatial`, `vfx`, and `upscale` (audio-reactive video and VFX
+  pipelines) are superseded by
+  [Reactor](https://github.com/Frozen-In-Flames/reactor), which renders
+  deterministic audio-reactive 3D video from WAV, M4A, or MIDI in the
+  browser.
+
+Still the only implementation of their job:
+
+- `minimax` remains the catalog to fine-tune dataset pipeline.
+- `vault` remains the Lucid Triangulation Records integrity gate.
+- `logo` remains the label logo generator.
+
+The notebooks and modules here are kept as the provenance record of
+how the family started; new work belongs in the successors named
+above.
+
 ## Install
 
 ```bash
