@@ -3,7 +3,17 @@
 Stages: ingest -> denoise -> roto matte -> provenance -> save -> QC.
 A FarmDispatcher turns an editorial timeline (OTIO or a JSON clip list)
 into a job queue. Heavy backends (imageio, onnxruntime, opentimelineio)
-are optional; every stage degrades to a deterministic stub without them.
+are optional, and the degradation rules are explicit:
+
+- Ingest has no stub. Without imageio there is no honest way to read
+  a frame, so ingest raises FrameDecoderUnavailableError rather than
+  substitute a fabricated one. (An earlier version silently replaced
+  the source with a random frame; that was a fabrication defect and
+  it is removed, with a regression test standing guard.)
+- Denoise and roto run their ONNX model for real when one is present.
+  Without a model they use a disclosed deterministic stub, and the
+  stage metadata and provenance record say so by name: a stub never
+  records a model name it did not run.
 """
 
 from __future__ import annotations
@@ -45,6 +55,18 @@ logging.basicConfig(level=logging.INFO,
 log = logging.getLogger("pmve.vfx")
 
 
+class FrameDecoderUnavailableError(RuntimeError):
+    """No frame decoder is available to read a source frame.
+
+    Raised by ingest instead of substituting a fabricated frame:
+    a pipeline that cannot read its input must say so, by name.
+    """
+
+
+class RotoModelError(RuntimeError):
+    """A roto model was present but could not produce a matte."""
+
+
 class Pipeline:
     def __init__(self, name: str,
                  stages: List[Callable[[Dict[str, Any]], Dict[str, Any]]]):
@@ -77,35 +99,109 @@ def ingest_exr_stage(ctx: Dict[str, Any]) -> Dict[str, Any]:
         raise FileNotFoundError(f"Missing source file: {src}")
     with open(src, 'rb') as fh:
         ctx['input_hash'] = hashlib.sha256(fh.read()).hexdigest()
-    if HAS_IMAGEIO:
-        img = imageio.imread(src)
-        if img.dtype == np.uint8:
-            ctx['frame'] = img.astype(np.float32) / 255.0
-        elif img.dtype == np.uint16:
-            ctx['frame'] = img.astype(np.float32) / 65535.0
-        else:
-            ctx['frame'] = img.astype(np.float32)
+    if not HAS_IMAGEIO:
+        raise FrameDecoderUnavailableError(
+            f"cannot ingest {src}: imageio is not installed, so no "
+            "frame decoder is available. Refusing to substitute a "
+            "fabricated frame for the source. Install imageio to "
+            "run ingest.")
+    img = imageio.imread(src)
+    if img.dtype == np.uint8:
+        ctx['frame'] = img.astype(np.float32) / 255.0
+    elif img.dtype == np.uint16:
+        ctx['frame'] = img.astype(np.float32) / 65535.0
     else:
-        ctx['frame'] = np.random.rand(1080, 1920, 3).astype(np.float32)
+        ctx['frame'] = img.astype(np.float32)
+    ctx['metadata']['ingest_decoder'] = "imageio"
     ctx['aovs'] = {}
     return ctx
 
 
+def _matte_from_outputs(outputs, shape) -> np.ndarray:
+    """Reduce an ONNX model's outputs to a 2D matte in [0, 1].
+
+    The first output is taken as the matte map: channel and batch
+    axes are averaged or peeled, and a spatial size mismatch is
+    resampled with a plain numpy bilinear pass. Outputs that cannot
+    be read as a matte raise RotoModelError instead of degrading
+    silently to an empty matte.
+    """
+    if outputs is None or len(outputs) == 0:
+        raise RotoModelError("roto model produced no outputs")
+    arr = np.asarray(outputs[0], dtype=np.float32)
+    if arr.ndim == 4:
+        arr = arr[0]
+        arr = arr[0] if arr.shape[0] == 1 else arr.mean(axis=0)
+    elif arr.ndim == 3:
+        arr = arr[0] if arr.shape[0] == 1 else arr.mean(axis=0)
+    elif arr.ndim != 2:
+        raise RotoModelError(
+            f"roto model output has unsupported rank {arr.ndim}; "
+            "expected a 2D, 3D, or 4D matte map")
+    if arr.shape != tuple(shape):
+        arr = _resize_bilinear(arr, shape)
+    if arr.size == 0:
+        raise RotoModelError("roto model produced an empty matte")
+    lo, hi = float(arr.min()), float(arr.max())
+    if lo < 0.0 or hi > 1.0:
+        arr = (arr - lo) / (hi - lo) if hi > lo else np.zeros_like(arr)
+    return np.clip(arr, 0.0, 1.0).astype(np.float32)
+
+
+def _resize_bilinear(arr: np.ndarray, shape) -> np.ndarray:
+    """Small bilinear resample, enough to fit a matte to its frame."""
+    h, w = int(shape[0]), int(shape[1])
+    src_h, src_w = arr.shape
+    if (src_h, src_w) == (h, w):
+        return arr
+    ys = np.linspace(0, src_h - 1, h)
+    xs = np.linspace(0, src_w - 1, w)
+    y0 = np.floor(ys).astype(int)
+    x0 = np.floor(xs).astype(int)
+    y1 = np.minimum(y0 + 1, src_h - 1)
+    x1 = np.minimum(x0 + 1, src_w - 1)
+    wy = (ys - y0)[:, None]
+    wx = (xs - x0)[None, :]
+    top = arr[y0][:, x0] * (1 - wx) + arr[y0][:, x1] * wx
+    bottom = arr[y1][:, x0] * (1 - wx) + arr[y1][:, x1] * wx
+    return (top * (1 - wy) + bottom * wy).astype(np.float32)
+
+
 def ml_roto_stage(ctx: Dict[str, Any]) -> Dict[str, Any]:
-    """Segmentation matte; synthetic circle when no ONNX model is present."""
+    """Segmentation matte.
+
+    With an ONNX model present, the session runs for real on the
+    frame (NCHW float32 in, first output reduced to a matte by
+    :func:`_matte_from_outputs`); a model that cannot produce a
+    matte raises RotoModelError. Without a model, a deterministic
+    synthetic circle is used and the metadata names it a stub.
+    """
     frame = ctx['frame']
     model_path = ctx.get('roto_model_path', 'models/sam_vit_h.onnx')
     if HAS_ORT and os.path.exists(model_path):
-        session = ort.InferenceSession(model_path)  # noqa: F841 (hook)
-        matte = np.zeros(frame.shape[:2], dtype=np.float32)
+        try:
+            session = ort.InferenceSession(
+                model_path, providers=["CPUExecutionProvider"])
+            input_name = session.get_inputs()[0].name
+            inp = np.expand_dims(
+                np.transpose(frame, (2, 0, 1)), axis=0).astype(np.float32)
+            outputs = session.run(None, {input_name: inp})
+        except Exception as exc:  # noqa: BLE001
+            raise RotoModelError(
+                f"roto model {model_path} failed to run: {exc}") from exc
+        ctx['aovs']['roto_matte'] = _matte_from_outputs(
+            outputs, frame.shape[:2])
+        ctx['metadata']['roto_model'] = os.path.basename(model_path)
+        ctx['metadata']['roto_backend'] = "onnx"
+        ctx['requires_human_review'] = False
     else:
         h, w = frame.shape[:2]
         y, x = np.ogrid[:h, :w]
         mask = ((x - w / 2) ** 2 + (y - h / 2) ** 2 <= (h / 4) ** 2)
-        matte = mask.astype(np.float32)
-    ctx['aovs']['roto_matte'] = matte
-    ctx['metadata']['roto_model'] = "stub_sam_v1"
-    ctx['requires_human_review'] = True
+        ctx['aovs']['roto_matte'] = mask.astype(np.float32)
+        ctx['metadata']['roto_model'] = "synthetic_circle_stub"
+        ctx['metadata']['roto_backend'] = "stub"
+        ctx['requires_human_review'] = True
     return ctx
 
 
@@ -121,9 +217,12 @@ def ml_denoise_stage(ctx: Dict[str, Any]) -> Dict[str, Any]:
         out = session.run(None, {input_name: inp})[0]
         denoised = np.transpose(out[0], (1, 2, 0))
         ctx['frame'] = np.clip(denoised, 0.0, 1.0)
+        ctx['metadata']['denoise_model'] = os.path.basename(model_path)
+        ctx['metadata']['denoise_backend'] = "onnx"
     else:
         ctx['frame'] = np.clip(frame * 0.95 + 0.05, 0.0, 1.0)
-    ctx['metadata']['denoise_model'] = "stub_optix_v2"
+        ctx['metadata']['denoise_model'] = "smoothing_stub"
+        ctx['metadata']['denoise_backend'] = "stub"
     return ctx
 
 
@@ -137,6 +236,11 @@ def write_provenance_stage(ctx: Dict[str, Any]) -> Dict[str, Any]:
         "models_used": {
             "denoise": ctx['metadata'].get('denoise_model'),
             "roto": ctx['metadata'].get('roto_model'),
+        },
+        "backends": {
+            "ingest": ctx['metadata'].get('ingest_decoder'),
+            "denoise": ctx['metadata'].get('denoise_backend'),
+            "roto": ctx['metadata'].get('roto_backend'),
         },
         "manual_review_required": ctx.get('requires_human_review', False),
     }
@@ -225,13 +329,14 @@ def setup_dummy_environment(base: str = ".") -> str:
     base_p = Path(base)
     (base_p / 'ingest').mkdir(parents=True, exist_ok=True)
     (base_p / 'renders').mkdir(parents=True, exist_ok=True)
-    if HAS_IMAGEIO:
-        for shot in ("sc01_sh010", "sc01_sh020"):
-            noise = (np.random.rand(1080, 1920, 3) * 255).astype(np.uint8)
-            imageio.imwrite(base_p / 'ingest' / f"{shot}_raw.tif", noise)
-    else:
-        for shot in ("sc01_sh010", "sc01_sh020"):
-            (base_p / 'ingest' / f"{shot}_raw.tif").touch()
+    if not HAS_IMAGEIO:
+        raise FrameDecoderUnavailableError(
+            "the demo writes and reads real frames, so it needs "
+            "imageio installed; without a decoder it will not "
+            "fabricate stand-in footage.")
+    for shot in ("sc01_sh010", "sc01_sh020"):
+        noise = (np.random.rand(1080, 1920, 3) * 255).astype(np.uint8)
+        imageio.imwrite(base_p / 'ingest' / f"{shot}_raw.tif", noise)
     timeline = {"clips": [
         {"name": "sc01_sh010",
          "source": str(base_p / 'ingest' / "sc01_sh010_raw.tif")},

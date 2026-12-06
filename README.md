@@ -95,8 +95,13 @@ A staged frame pipeline (ingest, denoise, roto matte, provenance,
 save, QC) plus a `FarmDispatcher` that turns an editorial timeline
 into a job queue. Every stage records into a cryptographic provenance
 ledger (input SHA-256, models used, review flags). ONNX models,
-imageio, and OpenTimelineIO are optional; without them each stage
-runs a deterministic stub so the pipeline still executes end to end.
+imageio, and OpenTimelineIO are optional, and the degradation
+rules are explicit: ingest has no stub and fails loudly with
+`FrameDecoderUnavailableError` when no decoder is installed,
+rather than substitute a fabricated frame; denoise and roto run
+their ONNX model for real when one is present, and without a
+model use a deterministic stub that the stage metadata and the
+provenance record name as a stub.
 
 ### upscale (4K UHD Video Enhancer)
 ffmpeg wrapper: removes a bottom-right watermark (delogo), upscales
