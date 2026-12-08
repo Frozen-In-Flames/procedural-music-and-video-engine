@@ -1,0 +1,47 @@
+Procedural Music and Video Engine: recorded end-to-end run
+Executed Dec 8, 2026, through the shipped CLI (cli.py), in an
+environment with the documented optional backends installed
+(opencv, librosa 0.11, onnxruntime, imageio). Fresh suite before
+the run: 41 passed, 2 skipped.
+
+1. Music (synth): `cli.py synth-demo --out song.wav`
+   Harmony, synthesis, formants, and mix stages ran; exported
+   song.wav, 3.00 s, PCM 16-bit, 264,644 bytes, peak 0.07
+   normalized. SHA-256 prefix 5483ba6d99c7e2d5.
+
+2. Video with the song as its audio track: a 3 s 320x240 test
+   pattern muxed with song.wav (ffmpeg), then the spatial engine:
+   `cli.py spatial av.mp4 --engine v2 --out spatial.mp4`
+   The v2 engine analyzed the song into bass, mid, and high bands
+   and warped every frame: output 640x240 (side-by-side render),
+   30 fps, 90 frames, 3.00 s, 3,110,226 bytes.
+   This run exposed a real defect: the v2 pan series, computed at
+   the RMS hop, can be shorter than the band series the frame
+   index scales by, and render() crashed with IndexError on the
+   final frames. Fixed in src/pmve/spatial.py (the pan index is
+   clamped to the pan series' own length) with a regression test
+   (tests/test_spatial.py::test_render_v2_pan_shorter_than_bands);
+   the render above is the post-fix run.
+
+3. VFX stages: `cli.py vfx --dir vfx/`
+   The staged pipeline (ingest, denoise, roto matte, provenance,
+   save, QC) executed over its demo shots and wrote ingest frames
+   and final comps under vfx/. The provenance record for each
+   shot names its backends exactly: ingest "imageio" (real frame
+   decode), denoise "smoothing_stub", roto "synthetic_circle_stub",
+   with manual_review_required true. Ingest has no stub in the
+   current code: without imageio it raises
+   FrameDecoderUnavailableError rather than inventing a frame.
+
+4. Upscale: `cli.py upscale spatial.mp4 --out upscaled.mp4`
+   ffmpeg delogo, Lanczos upscale to 3840 wide, and 60 fps
+   interpolation. The stage produced a valid 3840x1440, 60 fps
+   H.264 file; 1.58 s of the 3 s clip was written before the
+   sandbox CPU time cap stopped the encode. The stage runs; a
+   full-length 4K60 render is a matter of CPU time, not
+   capability, and no longer output is claimed here.
+
+5. Logo and vault: `cli.py logo --out logo.svg` wrote the Lucid
+   Triangulation Records crest (1,346 bytes). `cli.py vault-demo`
+   ran the integrity gate to completion: root hash
+   15faa73e28f0c4ef, status COMPLETE.

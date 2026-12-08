@@ -300,7 +300,15 @@ def render(input_path: str, output_path: str = "quantum_fft_output.mp4",
             cur = {'bass': float(audio['bass'][a_idx]),
                    'mids': float(audio['mids'][a_idx]),
                    'highs': float(audio['highs'][a_idx])}
-            cur_pan = float(pan[a_idx]) if is_stereo else 0.0
+            # The pan series is computed at the RMS hop, so it can be
+            # shorter than the band series a_idx indexes; clamp to its
+            # own length. (Defect found Dec 8, 2026: a 90-frame clip
+            # whose pan series held 100 entries crashed at a_idx 100
+            # when the band series ran longer.)
+            if is_stereo:
+                cur_pan = float(pan[min(a_idx, len(pan) - 1)])
+            else:
+                cur_pan = 0.0
             res = eng.process_frame(frame, cur, cur_pan, f_idx)
         out.write(res)
         if preview:
